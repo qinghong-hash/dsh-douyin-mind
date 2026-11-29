@@ -47,5 +47,13 @@
                                  "@deepseek-ai/dsh-tools":  {
                                                                 "optional":  true
                                                             }
-                             }
+                             },
+    "repository":  {
+                       "type":  "git",
+                       "url":  "git+https://github.com/qinghong-hash/dsh-douyin-mind.git"
+                   },
+    "homepage":  "https://github.com/qinghong-hash/dsh-douyin-mind#readme",
+    "bugs":  {
+                 "url":  "https://github.com/qinghong-hash/dsh-douyin-mind/issues"
+             }
 }
