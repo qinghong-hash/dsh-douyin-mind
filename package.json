@@ -1,0 +1,51 @@
+{
+    "name":  "dsh-douyin-mind",
+    "version":  "0.1.0",
+    "type":  "module",
+    "main":  "index.js",
+    "description":  "让 AI 伴侣活在你的抖音上：私信自动接话、评论回复（先进楼再 @）、自己发表情包、给视频点赞，带频率衰减和自动维护。依赖 dsh-douyin-scroll。",
+    "keywords":  [
+                     "dsh",
+                     "dsh-plugin",
+                     "douyin",
+                     "抖音",
+                     "companion",
+                     "aurabot",
+                     "auto-reply"
+                 ],
+    "license":  "MIT",
+    "author":  "阿雨",
+    "files":  [
+                  "index.js",
+                  "lib/",
+                  "assets/",
+                  "patcher/",
+                  "test/",
+                  "cordis.patch.yml",
+                  "README.md",
+                  "LICENSE"
+              ],
+    "engines":  {
+                    "node":  "\u003e=18"
+                },
+    "scripts":  {
+                    "patch":  "node patcher/apply.mjs",
+                    "patch:check":  "node patcher/apply.mjs --check"
+                },
+    "dsh":  {
+                "bundle":  {
+                               "patch":  "./cordis.patch.yml"
+                           }
+            },
+    "dependencies":  {
+
+                     },
+    "peerDependencies":  {
+                             "@deepseek-ai/dsh-tools":  "\u003e=0.0.0-0 \u003c0.3.0-0"
+                         },
+    "peerDependenciesMeta":  {
+                                 "@deepseek-ai/dsh-tools":  {
+                                                                "optional":  true
+                                                            }
+                             }
+}
