@@ -1,0 +1,26 @@
+# dsh-douyin-mind —— DSH bundle patch
+- insert:
+    - id: douyin-mind
+      name: 'dsh-douyin-mind'
+      config:
+        enabled: true
+        peerId: ''
+        peerName: ''
+        pollSec: 8
+        cooldownSec: 25
+        maxPerHour: 20
+        commentEnabled: true
+        commentPollSec: 30
+        priorityGapSec: 20
+        slowGapSec: 120
+        commentMaxPerHour: 6
+        mentionEnabled: true
+        mentionEveryMin: 180
+        proactive: true
+        proactiveMinMin: 150
+        proactiveMaxMin: 300
+        quietFrom: 1
+        quietTo: 8
+        stickerDir: ''
+        imageEnabled: false
+        port: 0
