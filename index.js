@@ -667,6 +667,21 @@ export function apply(ctx, config = {}) {
       execFile('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true }, () => {})
     } catch { /* 尽力而为 */ }
   }
+
+  /**
+   * 🔴 2026-11-30：只关「有窗口」的那个。
+   *   登录扫码那一下是带界面的浏览器，扫完没人关，它就一直在任务视图里挂着好几张空白缩略图。
+   *   这里只杀 主进程（不带 --type=）且没有 --headless 的，无头那个一动不动。
+   */
+  function killVisibleBrowsers() {
+    try {
+      const execFile = childProcess.execFile.bind(childProcess)
+      const ps = "Get-CimInstance Win32_Process -Filter \"Name='msedge.exe' OR Name='chrome.exe'\" | Where-Object { $_.CommandLine -like '*douyin-duty*' -and $_.CommandLine -notmatch '--headless' -and $_.CommandLine -notmatch '--type=' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} }"
+      execFile('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { windowsHide: true }, (err, stdout) => {
+        if (!err) log('已关掉带界面的浏览器（登录窗口残留）')
+      })
+    } catch { /* 尽力而为 */ }
+  }
   // ---- 抖音视频临时存放区：E:\Dsh Go\抖音视频临时存放区，超过 4 小时自动清空 ----
   const MEDIA_DIR = 'E:\\Dsh Go\\抖音视频临时存放区'
   function purgeMediaDir() {
@@ -888,6 +903,8 @@ export function apply(ctx, config = {}) {
     // 子维护器：每 5 分钟给「评论进楼 + 真 @」通道做一次体检（补丁/闸/熔断），坏了自修
     try {
       const probeTimer = setInterval(() => {
+        // 顺手收掉带界面的残留浏览器（登录扫码那种），任务视图里才不会挂一堆空白窗
+        try { killVisibleBrowsers() } catch { /* 忽略 */ }
         channel.probe()
           .then((r) => {
             guard?.beat?.('commentChannel')
