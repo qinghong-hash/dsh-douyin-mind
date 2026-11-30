@@ -12,8 +12,13 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PLUGIN = join(HERE, '..', 'index.js')
 
+// 别碰真环境：子维护器的状态/发送闸都写到这个临时目录里
+process.env.DOUYIN_HOME = join(process.env.TEMP || '.', 'sim-douyin-home')
+process.env.DOUYIN_SCROLL_DIR = process.env.DOUYIN_SCROLL_DIR || ''
+
 const sent = []
 const log = []
+const commentLog = []
 
 const server = http.createServer(async (req, res) => {
   const path = String(req.url || '').split('?')[0]
@@ -36,9 +41,26 @@ const server = http.createServer(async (req, res) => {
       sent.push({ kind: data.image ? 'image' : 'text', text: data.text || '', image: data.image || '' })
       return json({ ok: true, sent: true })
     }
-    if (path === '/api/douyin-duty/inbox') return json({ ok: true, at: [], replies: [] })
-    if (path === '/api/douyin-duty/comment/reply') return json({ ok: false, error: '模拟：翻不到评论' })
+    // 评论：给一条「别人回了我」的，用来验证进楼链路
+    if (path === '/api/douyin-duty/inbox') {
+      return json({
+        ok: true,
+        at: [],
+        replies: [{
+          kind: '回复了我的评论', nickname: '路人甲', content: '这你也懂',
+          aweme_id: '7000000000000000001', comment_id: '7000000000000000002',
+          root_comment_id: '7000000000000000003', work_url: 'https://www.douyin.com/video/7000000000000000001',
+          aweme_type: 0,
+        }],
+      })
+    }
+    if (path === '/api/douyin-duty/comment/reply') {
+      commentLog.push({ kind: 'reply', data })
+      // 模拟「网页里翻不到那一行」——新逻辑下不该再退化成真 @
+      return json({ ok: false, sent: false, error: '翻页后仍没有找到目标评论 7000000000000000002；未发送' })
+    }
     if (path === '/api/douyin-duty/comment/mention') {
+      commentLog.push({ kind: 'mention', data })
       sent.push({ kind: 'comment', text: data.text || '', mention: data.mention_name || '' })
       return json({ ok: true, sent: true })
     }
@@ -85,7 +107,7 @@ mod.apply(ctx, {
 })
 
 console.log('等插件跑两轮…')
-await new Promise((r) => setTimeout(r, 14000))
+await new Promise((r) => setTimeout(r, 26000))
 
 console.log('\n=== 结果 ===')
 console.log('发出的东西：')
@@ -99,6 +121,14 @@ const hasSep = sent.some((s) => s.text.includes('|||'))
 console.log('  发文字:', hasText ? 'OK' : '❌')
 console.log('  发表情图:', hasSticker ? 'OK' : '（表情库没有对应图，跳过属正常）')
 console.log('  竖线残留:', hasSep ? '❌ 还有 |||' : 'OK 已清掉')
+
+// —— 评论进楼链路 ——
+const triedReply = commentLog.filter((c) => c.kind === 'reply')
+const triedMention = commentLog.filter((c) => c.kind === 'mention')
+const passedTargetText = triedReply.some((c) => String(c.data.target_text || '').length > 0)
+console.log('  评论进楼: 尝试 ' + triedReply.length + ' 次', triedReply.length ? 'OK' : '❌ 压根没试')
+console.log('  带目标正文兜底:', passedTargetText ? 'OK' : '❌ 没传 target_text')
+console.log('  翻不到时不再发真@:', triedMention.length === 0 ? 'OK' : '❌ 又发了 ' + triedMention.length + ' 条真 @')
 
 server.close()
 process.exit(0)
