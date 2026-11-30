@@ -1,6 +1,6 @@
 {
     "name":  "dsh-douyin-mind",
-    "version":  "0.1.0",
+    "version": "0.2.0",
     "type":  "module",
     "main":  "index.js",
     "description":  "让 AI 伴侣活在你的抖音上：私信自动接话、评论回复（先进楼再 @）、自己发表情包、给视频点赞，带频率衰减和自动维护。依赖 dsh-douyin-scroll。",
