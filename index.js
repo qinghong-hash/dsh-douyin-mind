@@ -13,6 +13,7 @@ import { homedir } from 'node:os'
 import { likeVideo } from './lib/like.mjs'
 import { framesOf } from './lib/video.mjs'
 import { createGuard } from './lib/guard.mjs'
+import { createCommentChannel } from './lib/comment-channel.mjs'
 import { prepareStickerLib, pickStickerFrom, resolveStickerDir } from './lib/stickers.mjs'
 
 const LOG = '[douyin-mind]'
@@ -51,6 +52,25 @@ export function apply(ctx, config = {}) {
 
   // 母维护器：看住三条线的心跳，堵了就重置对应状态（子维护逻辑在各线自己里）
   let guard = null
+  // 子维护器：专盯「评论进楼回复 + 真 @」这条通道（补丁 / 发送闸 / 熔断 三道保险）
+  const DUTY_HOME = process.env.DOUYIN_HOME || join(homedir(), '.dsh', 'douyin-duty')
+  const ENGINE_DIR = process.env.DOUYIN_SCROLL_DIR || join(homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dsh-douyin-scroll')
+  const channel = createCommentChannel({
+    home: DUTY_HOME,
+    engineDir: ENGINE_DIR,
+    log,
+    warn,
+    applyPatch: async () => {
+      const patcher = join(dirname(fileURLToPath(import.meta.url)), 'patcher', 'apply.mjs')
+      if (!existsSync(patcher)) return { ok: false, error: '找不到 patcher/apply.mjs' }
+      try {
+        const out = childProcess.execFileSync(process.execPath, [patcher], { encoding: 'utf8', timeout: 120000 })
+        try { return JSON.parse(out) } catch { return { ok: true, raw: String(out).slice(0, 300) } }
+      } catch (error) {
+        return { ok: false, error: String(error?.message || error).slice(0, 200) }
+      }
+    },
+  })
   const aurabot = () => (typeof ctx.get === 'function' ? ctx.get('aurabot') : null)
 
   // 本轮已经被我们处理过的"最后一条消息指纹"，防止重复回
@@ -355,7 +375,7 @@ export function apply(ctx, config = {}) {
   }
 
   // ---- 评论：单独一条慢一点的线（比私信慢，不打扰人）----
-  const commentState = { handled: new Set(), sent: [], timer: null, busy: false, lastPriorityAt: 0, lastNormalAt: 0 }
+  const commentState = { handled: new Set(), sent: [], timer: null, busy: false, lastPriorityAt: 0, lastNormalAt: 0, failCount: new Map() }
 
   function commentBudgetLeft() {
     const now = Date.now()
@@ -372,6 +392,36 @@ export function apply(ctx, config = {}) {
     return list.filter((x) => x && x.comment_id)
   }
 
+  /** 这些错是「过一会儿可能就好了」—— 值得等一等再试，不要立刻降级成真 @ */
+  const TRANSIENT_REPLY_ERROR = /未就绪|翻页后仍没有找到|发送太密|被本地闸拦下|超时|timeout|没返回|未返回|Chrome|CDP|socket|ECONN|ETIMEDOUT/i
+
+  async function apiReplyOnce(payload) {
+    try {
+      return await api('/api/douyin-duty/comment/reply', payload) || { ok: false, error: '空返回' }
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) }
+    }
+  }
+
+  /**
+   * 进楼回复 + 一次等待重试。
+   * 🔴 2026-11-30 修：以前第一次失败就立刻退到「真 @」，可对端有本地发送闸
+   *    （api 45 秒、跨通道 15 秒），第二次尝试必被自己拦下，于是**每次都发成顶层 @**。
+   *    现在：遇到闸/临时错误先等到 wait_sec 再试一次，还是不行才往下退。
+   */
+  async function apiReplyWithRetry(payload, label) {
+    const first = await apiReplyOnce(payload)
+    if (first?.ok) return first
+    const waitSec = Math.max(0, Math.min(180, Number(first?.wait_sec) || 0))
+    const transient = TRANSIENT_REPLY_ERROR.test(String(first?.error || ''))
+    if (!waitSec && !transient) return first
+    const waitMs = waitSec ? waitSec * 1000 + 1500 : 8000
+    warn(`${label} 第一次没成（${String(first?.error || '').slice(0, 50)}），${Math.round(waitMs / 1000)} 秒后重试`)
+    await new Promise((r) => setTimeout(r, waitMs))
+    const second = await apiReplyOnce(payload)
+    return { ...second, retried: true, first_error: String(first?.error || '').slice(0, 160) }
+  }
+
   async function replyComment(item, said) {
     // 评论里不能带 <sticker:xx>、不能带 ||| 分隔符（那是 QQ 的分条写法），也不能带 @ 自己
     const plain = keepDouyinEmoji(String(said || '')
@@ -383,50 +433,62 @@ export function apply(ctx, config = {}) {
       .replace(/\s{2,}/g, ' ')
       .trim()) || String(said || '').replace(/\|\|\|/g, '，').trim()
     // 先试「进楼回复」（能在对方的评论下面看到）；翻不到就退回真 @，保证总能送到
-    try {
-      const inThread = await api('/api/douyin-duty/comment/reply', {
-        aweme_id: String(item.aweme_id || ''),
-        comment_id: String(item.comment_id || ''),
-        root_comment_id: String(item.root_comment_id || item.comment_id || ''),
-        work_url: item.work_url || '',
-        aweme_type: item.aweme_type,
-        text: plain,
-        mode: 'api',
-        confirm: true,
-      })
-      if (inThread?.ok) return inThread
-      warn(`进楼没成，退回真 @：${inThread?.error || ''}`.slice(0, 120))
-    } catch (error) {
-      warn('进楼出错：' + (error?.message || error))
+    const gate = channel.canSend()
+    if (!gate.ok) return { ok: false, deferred: true, error: `通道熔断中，还要等 ${gate.waitSec} 秒` }
+    const base = {
+      aweme_id: String(item.aweme_id || ''),
+      work_url: item.work_url || '',
+      aweme_type: item.aweme_type,
+      text: plain,
+      // 用对方那条评论的正文兜底找行：图文页/深楼层里 cid 常常对不上，只按 cid 会一直翻不到
+      target_text: String(item.content || '').replace(/^@[^\s:：]+/, '').trim().slice(0, 60),
+      mode: 'api',
+      confirm: true,
     }
+    const inThread = await apiReplyWithRetry({ ...base, comment_id: String(item.comment_id || ''), root_comment_id: String(item.root_comment_id || item.comment_id || '') }, '进楼回复')
+    channel.noteAttempt({ phase: 'thread', ok: Boolean(inThread?.ok), rateLimited: Boolean(inThread?.rate_limited), error: inThread?.error || '' })
+    if (inThread?.ok) return inThread
+    // 被限流 / 还在闸里 ⇒ 别再换通道硬塞，等下一轮
+    if (inThread?.rate_limited || /403|限流/.test(String(inThread?.error || '')) || inThread?.wait_sec) {
+      warn(`进楼没成（${String(inThread?.error || '').slice(0, 60)}），也不换真 @，等下一轮`)
+      return { ok: false, deferred: true, error: inThread?.error || '等下一轮' }
+    }
+    warn(`进楼没成，退回真 @：${inThread?.error || ''}`.slice(0, 120))
     // 第二步：进不了他那一楼，就直接回到「她那楼」下面（还是楼内，不另开顶层）
+    let rootError = ''
     try {
       const rootId = String(item.root_comment_id || '').trim()
       if (rootId && rootId !== String(item.comment_id || '')) {
-        const inRoot = await api('/api/douyin-duty/comment/reply', {
-          aweme_id: String(item.aweme_id || ''),
-          comment_id: rootId,
-          root_comment_id: rootId,
-          work_url: item.work_url || '',
-          aweme_type: item.aweme_type,
-          text: plain,
-          mode: 'api',
-          confirm: true,
-        })
+        const inRoot = await apiReplyWithRetry({ ...base, comment_id: rootId, root_comment_id: rootId }, '回到我那楼')
+        channel.noteAttempt({ phase: 'root', ok: Boolean(inRoot?.ok), rateLimited: Boolean(inRoot?.rate_limited), error: inRoot?.error || '' })
         if (inRoot?.ok) return inRoot
-        warn(`回到她那楼也没成，最后用真 @：${inRoot?.error || ''}`.slice(0, 120))
+        rootError = String(inRoot?.error || '')
+        warn(`回到她那楼也没成，最后用真 @：${rootError}`.slice(0, 120))
       }
     } catch (error) {
-      warn('回到她那楼出错：' + (error?.message || error))
+      rootError = String(error?.message || error)
+      warn('回到她那楼出错：' + rootError)
+    }
+    /**
+     * 🔴 2026-11-30：网页版的评论区按热度排序、**没有「跳到某条评论」的能力**
+     *    （手机 App 是原生评论详情页，所以一点就到位）。
+     *    两条进楼路都因为「翻不到那一行」而失败时，再发一条顶层真 @ 只是在刷评论区 ——
+     *    所以这里改成不发，等下一轮网页列表变了再试。
+     */
+    const notFound = /没有找到目标评论/.test(String(inThread?.error || '')) && (!rootError || /没有找到目标评论/.test(rootError))
+    if (notFound) {
+      return { ok: false, deferred: true, error: '页面上翻不到那条评论（网页版没法跳楼层），这轮先不发 @' }
     }
     const who = String(item.nickname || '').trim()
     if (!who) return { ok: false, error: '不知道 @ 谁' }
-    return api('/api/douyin-duty/comment/mention', {
+    const mentioned = await api('/api/douyin-duty/comment/mention', {
       aweme_id: String(item.aweme_id || ''),
       text: plain,
       mention_name: who,
       confirm: true,
-    })
+    }).catch((error) => ({ ok: false, error: String(error?.message || error) }))
+    channel.noteAttempt({ phase: 'mention', ok: Boolean(mentioned?.ok), error: mentioned?.error || '' })
+    return mentioned
   }
 
   async function commentTick() {
@@ -472,9 +534,17 @@ export function apply(ctx, config = {}) {
           log(`回了 ${who} 的评论：${said.slice(0, 24)}`)
           void likeOnce(item.aweme_id, '回了评论')
           await remember(`抖音上 ${who} 评论说：「${what.slice(0, 60)}」，我回了：「${said.slice(0, 60)}」`, 0.25, ['抖音评论'])
+        } else if (r?.deferred) {
+          // 限流 / 闸里 —— 记一笔失败次数，下一轮还能再试，不算"处理过"
+          const key = String(item.comment_id)
+          commentState.failCount.set(key, (commentState.failCount.get(key) || 0) + 1)
+          if (commentState.failCount.get(key) >= 3) commentState.handled.add(key)
+          warn(`评论这一条先放着（第 ${commentState.failCount.get(key)} 次没成）：${r?.error || ''}`)
         } else {
-          warn(`评论没发出去：${r?.error || JSON.stringify(r).slice(0, 120)}`)
-          commentState.handled.add(String(item.comment_id))
+          const key = String(item.comment_id)
+          commentState.failCount.set(key, (commentState.failCount.get(key) || 0) + 1)
+          if (commentState.failCount.get(key) >= 2) commentState.handled.add(key)
+          warn(`评论没发出去（第 ${commentState.failCount.get(key)} 次）：${r?.error || JSON.stringify(r).slice(0, 120)}`)
         }
         await new Promise((r) => setTimeout(r, 4000))
       }
@@ -483,6 +553,8 @@ export function apply(ctx, config = {}) {
     } finally {
       commentState.busy = false
       guard?.beat?.('comment')
+      channel.beat()
+      guard?.beat?.('commentChannel')
     }
   }
   /** 主人多久没说话了（小时）；没有记录就当 0 */
@@ -797,13 +869,39 @@ export function apply(ctx, config = {}) {
           timeoutMs: 900000,
           recover: () => { killProfileBrowsers(); warn('[维护] 清理后台浏览器，下次会重新拉起') },
         },
+        // 子维护器自己的心跳：它每 5 分钟体检一次；15 分钟没动静说明体检也卡住了
+        commentChannel: {
+          timeoutMs: 900000,
+          recover: async () => {
+            const r = await channel.probe()
+            if (!r.ok) warn('[维护] 通道自修没修干净：' + (r.issues || []).join('；'))
+          },
+        },
       },
     })
     guard.beat('dm')
     guard.beat('comment')
     guard.beat('browser')
+    guard.beat('commentChannel')
     guard.start()
     runPatcher()
+    // 子维护器：每 5 分钟给「评论进楼 + 真 @」通道做一次体检（补丁/闸/熔断），坏了自修
+    try {
+      const probeTimer = setInterval(() => {
+        channel.probe()
+          .then((r) => {
+            guard?.beat?.('commentChannel')
+            if (!r.ok) warn('[维护] 评论通道体检异常：' + (r.issues || []).join('；'))
+          })
+          .catch((e) => warn('[维护] 通道体检出错：' + (e?.message || e)))
+      }, 5 * 60_000)
+      probeTimer?.unref?.()
+      channel.probe().then((r) => {
+        log(`[维护] 评论通道首次体检：${r.ok ? '正常' : '有 ' + (r.issues || []).length + ' 处需要修'}`)
+      }).catch(() => {})
+    } catch (error) {
+      warn('[维护] 启动通道体检失败：' + (error?.message || error))
+    }
     // 先体检：系统 / 她 / 抖音引擎 / 表情库 / Python，缺什么直接说
     try { selfCheck() } catch (error) { warn('体检失败：' + (error?.message || error)) }
     // 表情库：没目录就建，空库用自带表情填，装了 dsh-meme 就把它的一起接进来
