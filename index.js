@@ -14,6 +14,8 @@ import { likeVideo } from './lib/like.mjs'
 import { framesOf } from './lib/video.mjs'
 import { createGuard } from './lib/guard.mjs'
 import { createCommentChannel } from './lib/comment-channel.mjs'
+import { publishDraft, renderMoodVideo } from './lib/publish.mjs'
+import { createPublishGate } from './lib/publish-gate.mjs'
 import { prepareStickerLib, pickStickerFrom, resolveStickerDir } from './lib/stickers.mjs'
 
 const LOG = '[douyin-mind]'
@@ -37,9 +39,9 @@ export function apply(ctx, config = {}) {
     port: 0,
     commentEnabled: true,
     commentPollSec: 30,
-    priorityGapSec: 20,
-    slowGapSec: 120,
-    commentMaxPerHour: 6,
+    priorityGapSec: 90,      // 叫我的评论：90 秒起
+    slowGapSec: 240,         // 普通评论：4 分钟起（下面还会加随机抖动）
+    commentMaxPerHour: 4,
     mentionEnabled: true,
     mentionEveryMin: 180,
     imageEnabled: false,
@@ -392,6 +394,15 @@ export function apply(ctx, config = {}) {
     return list.filter((x) => x && x.comment_id)
   }
 
+  /**
+   * 评论之间的间隔（带随机抖动）：风控不只看频率，固定节奏比"慢但匀速"更像机器。
+   *   叫我：90~150 秒；普通：240~420 秒
+   */
+  function commentGapMs(priority) {
+    const base = priority ? Number(cfg.priorityGapSec ?? 90) : Number(cfg.slowGapSec ?? 240)
+    const spread = priority ? 60 : 180
+    return (base + Math.random() * spread) * 1000
+  }
   /** 这些错是「过一会儿可能就好了」—— 值得等一等再试，不要立刻降级成真 @ */
   const TRANSIENT_REPLY_ERROR = /未就绪|翻页后仍没有找到|发送太密|被本地闸拦下|超时|timeout|没返回|未返回|Chrome|CDP|socket|ECONN|ETIMEDOUT/i
 
@@ -494,6 +505,11 @@ export function apply(ctx, config = {}) {
   async function commentTick() {
     if (!cfg.enabled || cfg.commentEnabled === false || commentState.busy) return
     if (existsSync(PAUSE_FILE)) return
+    // 正在发布作品：浏览器和页面都被占着，这条线整个让路
+    if (typeof channel.isPublishing === 'function' && channel.isPublishing()) {
+      warn('正在发布作品，评论这轮跳过（发布锁）')
+      return
+    }
     commentState.busy = true
     try {
       const items = await readInboxComments()
@@ -506,10 +522,12 @@ export function apply(ctx, config = {}) {
       items.sort((a, b) => (isMine(b) ? 1 : 0) - (isMine(a) ? 1 : 0))
       for (const item of items) {
         if (commentState.handled.has(String(item.comment_id))) continue
+        if (channel.isUnreachable(item.comment_id)) continue   // 之前翻不到、还没过期，先不折腾
+        if (channel.isQuarantined(item.aweme_id)) continue       // 刚发的作品，发布后 60 分钟内先不回它下面的评论
         if (commentBudgetLeft() <= 0) break
         const mine = isMine(item)
-        if (mine && now - commentState.lastPriorityAt < Number(cfg.priorityGapSec ?? 20) * 1000) continue
-        if (!mine && now - commentState.lastNormalAt < Number(cfg.slowGapSec ?? 120) * 1000) break
+        if (mine && now - commentState.lastPriorityAt < commentGapMs(true)) continue
+        if (!mine && now - commentState.lastNormalAt < commentGapMs(false)) break
         const who = String(item.nickname || '有人')
         const what = String(item.content || '').slice(0, 150)
         if (!what) { commentState.handled.add(String(item.comment_id)); continue }
@@ -535,6 +553,7 @@ export function apply(ctx, config = {}) {
           void likeOnce(item.aweme_id, '回了评论')
           await remember(`抖音上 ${who} 评论说：「${what.slice(0, 60)}」，我回了：「${said.slice(0, 60)}」`, 0.25, ['抖音评论'])
         } else if (r?.deferred) {
+          if (/翻不到那条评论|没有找到目标评论/.test(String(r?.error || ''))) channel.markUnreachable(item.comment_id)
           // 限流 / 闸里 —— 记一笔失败次数，下一轮还能再试，不算"处理过"
           const key = String(item.comment_id)
           commentState.failCount.set(key, (commentState.failCount.get(key) || 0) + 1)
@@ -863,6 +882,84 @@ export function apply(ctx, config = {}) {
       warn('自动补丁调用出错：' + (error?.message || error))
     }
   }
+  /**
+   * 自主发作品：按当时心情，隔一阵自己发一条「心情短片」。
+   * 规矩：一天最多 2 条、禁区词不发、发布期间拿锁、发布后隔离新作品 60 分钟。
+   */
+  const publishState = { at: 0, timer: null, busy: false, done: [] }
+
+  function readMood() {
+    try {
+      const f = join(process.env.USERPROFILE || homedir(), '.dsh', 'plugins-data', 'aurabot', 'mood.json')
+      const j = JSON.parse(readFileSync(f, 'utf8'))
+      const v = Number(j?.value ?? 50)
+      const mood = v >= 70 ? 'happy' : v >= 45 ? 'calm' : v >= 25 ? 'sad' : 'angry'
+      return { value: v, mood, reason: String(j?.reason || '').slice(0, 60) }
+    } catch {
+      return { value: 50, mood: 'neutral', reason: '' }
+    }
+  }
+
+  function nextPublishDelay() {
+    const min = Math.max(30, Number(cfg.publishMinMin ?? 120))
+    const max = Math.max(min + 30, Number(cfg.publishMaxMin ?? 300))
+    return (min + Math.random() * (max - min)) * 60 * 1000
+  }
+
+  async function publishTick() {
+    if (!cfg.enabled || cfg.publishEnabled === false) return
+    if (publishState.busy || existsSync(PAUSE_FILE)) return
+    if (Date.now() < publishState.at) return
+    publishState.at = Date.now() + nextPublishDelay()
+
+    const gate = createPublishGate({ home: DUTY_HOME, dailyLimit: Number(cfg.publishDailyLimit ?? 2) })
+    const before = gate.check({ title: '' })
+    if (!before.ok) { log(`[发布] 今天不发了：${before.reason}`); return }
+    if (channel.isPublishing()) return
+
+    publishState.busy = true
+    const m = readMood()
+    let locked = false
+    try {
+      const said = await think(
+        `你现在心情是 ${m.mood}（${m.value}/100${m.reason ? `，因为：${m.reason}` : ''}）。` +
+          '想发一条很短的竖屏小视频，像随手发个心情那种：只写一句话，20 字以内，口语、有点生活气。' +
+          '可以用一个抖音自带表情（方括号写法，比如 [捂脸]）。不要提 AI、模型、插件、系统，不要写解释。' +
+          '如果这会儿实在没什么想说的，只输出 [沉默]。',
+        [], 'comment'
+      )
+      if (!said || said === '[沉默]') { log('[发布] 这轮没什么想说的，跳过'); return }
+
+      const title = String(said).replace(/<[^>]+>/g, '').replace(/\|\|\|/g, '，').trim().slice(0, 30)
+      const verdict = gate.check({ title })
+      if (!verdict.ok) { warn(`[发布] ${verdict.reason}`); return }
+
+      const dir = join(DUTY_HOME, 'state', 'mood-videos')
+      const video = renderMoodVideo({ text: title, mood: m.mood, outDir: dir })
+      const videoFile = video.ok ? video.file : ''
+      if (!video.ok) { warn('[发布] 生成视频失败：' + video.error); return }
+
+      channel.setPublishing(true); locked = true
+      log(`[发布] 打算发：${title}`)
+      const r = await publishDraft({ file: video.file, title, publish: true, log: (s) => log(`[发布] ${s}`) })
+      if (r.ok && r.mode === 'published') {
+        const q = gate.bump()
+        channel.quarantineWork('*')   // 拿不到作品 ID，保守起见整体隔离 60 分钟
+        publishState.done.push({ at: Date.now(), title, mood: m.mood })
+        log(`[发布] 已发布：${title}（今天第 ${q.count} 条）`)
+      } else {
+        warn(`[发布] 没发出去：${r.error || JSON.stringify(r).slice(0, 120)}`)
+      }
+    } catch (error) {
+      warn('[发布] 出错：' + (error?.message || error))
+    } finally {
+      if (locked) channel.setPublishing(false)
+      try { if (videoFile) rmSync(videoFile, { force: true }) } catch { /* 删不掉就留着 */ }
+      publishState.busy = false
+      guard?.beat?.('publish')
+    }
+  }
+
   function start() {
     if (state.timer || commentState.timer) return
     stopped = false
@@ -918,6 +1015,16 @@ export function apply(ctx, config = {}) {
       }).catch(() => {})
     } catch (error) {
       warn('[维护] 启动通道体检失败：' + (error?.message || error))
+    }
+
+    // 自主发作品：隔一阵看一眼，想发就发一条（配额 2 条/天，发布期间评论线让路）
+    try {
+      publishState.at = Date.now() + nextPublishDelay()
+      publishState.timer = setInterval(() => { publishTick().catch((e) => warn('[发布] 轮询出错：' + (e?.message || e))) }, 10 * 60_000)
+      publishState.timer?.unref?.()
+      if (cfg.publishEnabled !== false) log('[发布] 已开启自主发作品（一天最多 2 条，按心情）')
+    } catch (error) {
+      warn('[发布] 启动失败：' + (error?.message || error))
     }
     // 先体检：系统 / 她 / 抖音引擎 / 表情库 / Python，缺什么直接说
     try { selfCheck() } catch (error) { warn('体检失败：' + (error?.message || error)) }
