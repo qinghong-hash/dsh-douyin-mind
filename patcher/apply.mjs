@@ -204,6 +204,17 @@ const RULES = [
     replace: "        work_url: body.work_url, aweme_type: body.aweme_type, text: body.text, target_text: body.target_text, confirm: body.confirm === true, mode: 'api',",
   },
   {
+    id: 'index.comment-min-gap',
+    file: 'index.js',
+    desc: '评论发送闸拉长：api 45 秒 → 180 秒，真 @ 20 → 45 秒，跨通道 15 → 60 秒',
+    marker: 'const MIN_GAP = { api: 180, ui: 45 }',
+    anchor: "  const MIN_GAP = { api: 45, ui: 20 }",
+    replace: "  const MIN_GAP = { api: 180, ui: 45 }",
+    extra: [
+      { anchor: 'const gapAny = 15_000', replace: 'const gapAny = 60_000' }
+    ]
+  },
+  {
     id: 'publish-ui.scroll-depth',
     file: 'lib/comment-publish-ui.mjs',
     desc: '进楼回复时翻页更深（16 次 → 34 次，滚动 700 → 900）',
@@ -228,6 +239,72 @@ const RULES = [
       {
         anchor: '    if(result.visible_n===lastProbe?.visible_n)await scrollComments(c,-100)',
         replace: '    if (Number(result.total_n || 0) > 70) break\n    if(result.visible_n===lastProbe?.visible_n)await scrollComments(c,-100)',
+      },
+    ],
+  },
+  {
+    id: 'comment-api.direct-fallback',
+    file: 'tools/comment-api.mjs',
+    desc: '翻不到目标评论那一行时，用页面签名 XHR 直发（楼根已知才走，带几道防护）',
+    marker: 'function directPublish',
+    anchor: "  const published = await publishComment(c, { aweme_id: AWEME, root: plan.root || '', reply_to: plan.reply_to || '', derive: Boolean(plan.derive), text: TEXT, target_text: TARGET_TEXT })",
+    replace: `  let published = await publishComment(c, { aweme_id: AWEME, root: plan.root || '', reply_to: plan.reply_to || '', derive: Boolean(plan.derive), text: TEXT, target_text: TARGET_TEXT })
+  // 翻不到那一行但有楼根 ⇒ 直接签名 XHR 发（防护：开关 / 只试一次 / 楼根像 cid / 拿到 cid 才算数）
+  if (!process.env.DOUYIN_NO_DIRECT && !published.attempted && /没有找到目标评论|判不出/.test(String(published.error || '')) && (ROOT || REPLY)) {
+    const dr0 = String(ROOT || REPLY || '')
+    if (/^\d{12,}$/.test(dr0)) {
+      const dt = (ROOT && REPLY && ROOT !== REPLY) ? REPLY : ''
+      try {
+        const d = await directPublish(c, { aweme: AWEME, text: TEXT, root: dr0, replyTo: dt })
+        if (d && d.cid && /^\d+$/.test(String(d.cid))) {
+          published = { attempted: true, ok: true, cid: String(d.cid), http: d.http, status_code: d.status_code, root: dr0, reply_to: dt, how: 'direct-api', direct: true }
+        } else {
+          published = { ...published, direct_tried: true, direct_raw: d && d.raw }
+        }
+      } catch (e) {
+        published = { ...published, direct_tried: true, direct_error: String(e && e.message || e).slice(0, 200) }
+      }
+    }
+  }`,
+    extra: [
+      {
+        anchor: 'let c\ntry {',
+        replace: `/** 页面翻不到目标那一行时的兜底：直接在页面里用签名 XHR 发（楼根已知才走） */
+async function directPublish(c, { aweme, text, root, replyTo }) {
+  const code = \`(async () => {
+    const COMMON = {
+      device_platform: 'webapp', aid: '6383', channel: 'channel_pc_web',
+      pc_client_type: '1', version_code: '190500', version_name: '19.5.0',
+      cookie_enabled: 'true', screen_width: '1920', screen_height: '1080',
+      browser_language: 'zh-CN', browser_platform: 'Win32', browser_name: 'Chrome',
+      browser_version: '141.0.0.0', engine_name: 'Blink', engine_version: '141.0.0.0',
+      os_name: 'Windows', os_version: '10', platform: 'PC'
+    }
+    function qs(d) { return Object.keys(d).map(k => encodeURIComponent(k) + '=' + encodeURIComponent(d[k])).join('&') }
+    const body = new URLSearchParams()
+    body.set('aweme_id', \${JSON.stringify(aweme)})
+    body.set('text', \${JSON.stringify(text)})
+    body.set('text_extra', '[]')
+    body.set('reply_id', \${JSON.stringify(root || '')})
+    body.set('reply_to_reply_id', \${JSON.stringify(replyTo || '')})
+    body.set('sticker_ids', '')
+    body.set('origin_text', \${JSON.stringify(text)})
+    const url = 'https://www.douyin.com/aweme/v1/web/comment/publish/?' + qs(COMMON)
+    const r = await fetch(url, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: body.toString() })
+    const text2 = await r.text()
+    let j = null
+    try { j = JSON.parse(text2) } catch (e) {}
+    return { http: r.status, cid: (j && j.comment && j.comment.cid) ? String(j.comment.cid) : '', status_code: j ? j.status_code : null, raw: text2.slice(0, 200) }
+  })()\`
+  const raw = await c.ev(code)
+  let j = {}
+  if (raw && typeof raw === 'object') j = raw
+  else { try { j = JSON.parse(raw) } catch {} }
+  return j || {}
+}
+
+let c
+try {`,
       },
     ],
   },
