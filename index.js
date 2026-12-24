@@ -16,6 +16,7 @@ import { createGuard } from './lib/guard.mjs'
 import { createCommentChannel } from './lib/comment-channel.mjs'
 import { publishDraft, renderMoodVideo } from './lib/publish.mjs'
 import { createPublishGate } from './lib/publish-gate.mjs'
+import { createRuntimeGuard } from './lib/runtime-guard.mjs'
 import { prepareStickerLib, pickStickerFrom, resolveStickerDir } from './lib/stickers.mjs'
 
 const LOG = '[douyin-mind]'
@@ -39,9 +40,9 @@ export function apply(ctx, config = {}) {
     port: 0,
     commentEnabled: true,
     commentPollSec: 30,
-    priorityGapSec: 90,      // 叫我的评论：90 秒起
-    slowGapSec: 240,         // 普通评论：4 分钟起（下面还会加随机抖动）
-    commentMaxPerHour: 4,
+    priorityGapSec: 180,     // 稳档：叫我的评论 3 分钟起（下面加抖动到 8 分钟）
+    slowGapSec: 360,         // 稳档：普通评论 6 分钟起（抖动到 12 分钟）
+    commentMaxPerHour: 2,
     mentionEnabled: true,
     mentionEveryMin: 180,
     imageEnabled: false,
@@ -73,6 +74,14 @@ export function apply(ctx, config = {}) {
       }
     },
   })
+
+  // 运行环境守卫：多开 / 没有 aurabot / 连不上宿主 时自动静默与退避
+  const runtime = createRuntimeGuard({
+    home: DUTY_HOME,
+    hasAurabot: () => Boolean(aurabot()),
+    log,
+    warn,
+  })
   const aurabot = () => (typeof ctx.get === 'function' ? ctx.get('aurabot') : null)
 
   // 本轮已经被我们处理过的"最后一条消息指纹"，防止重复回
@@ -95,21 +104,92 @@ export function apply(ctx, config = {}) {
   }
 
   /** DSH 网页端口：优先自己探测，探测不到用配置 */
-  function baseUrl() {
-    if (cfg.port) return `http://127.0.0.1:${cfg.port}`
+  // 宿主端口每次重启都会变，不能写死：先看配置/注入，再扫一遍本机监听端口
+  let baseUrlState = { url: '', at: 0 }
+
+  function portFromCtx() {
     const ws = typeof ctx.get === 'function' ? ctx.get('webServer') : null
     const port = ws?.server?.address?.()?.port || ws?.port || ws?.address?.()?.port
-    if (port) return `http://127.0.0.1:${port}`
-    return 'http://127.0.0.1:5173'
+    return port || 0
+  }
+
+  function listenPortsOfHost() {
+    try {
+      // netstat 比 Get-NetTCPConnection 快得多（后者要几秒，还容易超时）
+      // netstat 输出很大，交给 findstr 先筛一遍 LISTENING，避免 maxBuffer 爆掉
+      const out = childProcess.execFileSync('cmd', ['/c', 'netstat -ano -p tcp | findstr LISTENING'],
+        { encoding: 'utf8', timeout: 8000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 })
+      const ports = []
+      for (const line of String(out).split(/\r?\n/)) {
+        if (!/LISTENING/i.test(line)) continue
+        // 形如： TCP  127.0.0.1:52150  0.0.0.0:0  LISTENING  1234
+        const m = line.match(/[\d.]+:(\d+)\s+[\d.*]+:\d+\s+LISTENING/i)
+        if (m) ports.push(Number(m[1]))
+      }
+      return [...new Set(ports)].filter((n) => Number.isFinite(n) && n >= 1024 && n <= 65535)
+    } catch { return [] }
+  }
+
+  async function pickBaseUrl() {
+    const tried = []
+    const candidates = []
+
+    // ① 外部守护脚本写完的端口文件（最可靠：它自己一个个试出来的）
+    try {
+      const dir = process.env.DOUYIN_HOME || join(homedir(), '.dsh', 'douyin-duty')
+      const p = Number(String(readFileSync(join(dir, 'state', 'host-port.txt'), 'utf8')).trim())
+      if (Number.isFinite(p) && p > 1024) candidates.push(p)
+    } catch { /* 没写到就往下走 */ }
+
+    if (cfg.port) candidates.push(Number(cfg.port))
+    const ctxPort = portFromCtx()
+    if (ctxPort) candidates.push(ctxPort)
+    if (baseUrlState.url) candidates.push(Number(baseUrlState.url.split(':').pop()))
+    for (const p of listenPortsOfHost()) if (p >= 50000 && p <= 55000) candidates.push(p)
+
+    for (const p of [...new Set(candidates.filter(Boolean))]) {
+      tried.push(p)
+      try {
+        const r = await fetch(`http://127.0.0.1:${p}/api/douyin-duty/config`, { signal: AbortSignal.timeout(2500) })
+        if (!r.ok && r.status !== 405 && r.status !== 400) continue
+        // 必须真的是这个 API 的 JSON，否则会误判成别的服务（比如网页端返回 index.html 也是 200）
+        const text = await r.text()
+        if (!/^\s*[{[]/.test(text)) continue
+        try { JSON.parse(text) } catch { continue }
+        baseUrlState = { url: `http://127.0.0.1:${p}`, at: Date.now() }
+        if (tried.length > 1) log(`宿主端口探到了 ${p}（试过 ${tried.join(',')}）`)
+        return baseUrlState.url
+      } catch { /* 换下一个 */ }
+    }
+    // 探不到就把现场写下来，省得只能靠猜
+    try {
+      const dir = process.env.DOUYIN_HOME || 'C:\\Users\\1\\.dsh\\douyin-duty'
+      writeFileSync(`${dir}\\state\\probe-debug.log`,
+        `${new Date().toISOString()} 候选=${candidates.join(',')} 试过=${tried.join(',')}\n`, { flag: 'a' })
+    } catch { /* 忽略 */ }
+    return baseUrlState.url || 'http://127.0.0.1:5173'
+  }
+
+  function baseUrl() {
+    return baseUrlState.url || (cfg.port ? `http://127.0.0.1:${cfg.port}` : 'http://127.0.0.1:5173')
   }
 
   async function api(path, body) {
-    const res = await fetch(baseUrl() + path, {
-      method: body ? 'POST' : 'GET',
-      headers: { 'content-type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(120000),
-    })
+    // 还没解出端口就先解一次（解不出来才退回默认）
+    if (!baseUrlState.url) { try { await pickBaseUrl() } catch { /* 忽略 */ } }
+    let res
+    try {
+      res = await fetch(baseUrl() + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'content-type': 'application/json' },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(120000),
+      })
+      runtime?.noteApiResult?.(true)
+    } catch (error) {
+      runtime?.noteApiResult?.(false)
+      throw error
+    }
     guard?.beat?.('browser')
     const text = await res.text()
     try {
@@ -271,6 +351,8 @@ export function apply(ctx, config = {}) {
 
   async function tick() {
     if (!cfg.enabled) return
+    const g = runtime.canWork()
+    if (!g.ok) { warn(`[运行] 私信线跳过：${g.reason}`); return }
     if (state.busy) {
       // 万一上一轮卡死没释放，超过 3 分钟就强制放行
       if (Date.now() - (state.busyAt || 0) > 180000) { state.busy = false; warn('上一轮卡住了，强制放行') } else return
@@ -399,8 +481,8 @@ export function apply(ctx, config = {}) {
    *   叫我：90~150 秒；普通：240~420 秒
    */
   function commentGapMs(priority) {
-    const base = priority ? Number(cfg.priorityGapSec ?? 90) : Number(cfg.slowGapSec ?? 240)
-    const spread = priority ? 60 : 180
+    const base = priority ? Number(cfg.priorityGapSec ?? 180) : Number(cfg.slowGapSec ?? 360)
+    const spread = priority ? 300 : 360
     return (base + Math.random() * spread) * 1000
   }
   /** 这些错是「过一会儿可能就好了」—— 值得等一等再试，不要立刻降级成真 @ */
@@ -490,21 +572,18 @@ export function apply(ctx, config = {}) {
     if (notFound) {
       return { ok: false, deferred: true, error: '页面上翻不到那条评论（网页版没法跳楼层），这轮先不发 @' }
     }
-    const who = String(item.nickname || '').trim()
-    if (!who) return { ok: false, error: '不知道 @ 谁' }
-    const mentioned = await api('/api/douyin-duty/comment/mention', {
-      aweme_id: String(item.aweme_id || ''),
-      text: plain,
-      mention_name: who,
-      confirm: true,
-    }).catch((error) => ({ ok: false, error: String(error?.message || error) }))
-    channel.noteAttempt({ phase: 'mention', ok: Boolean(mentioned?.ok), error: mentioned?.error || '' })
-    return mentioned
+    // 2026-12-23：真 @ 那条退路撤了 —— 翻不到那一行时引擎会改用签名 XHR 直发（兜底），
+    // 剩下这条顶层 @ 只会刷评论区（还慢、还未必送达）。这里只记一笔，不再真发。
+    warn('正常情况下轮不到真 @：进楼和兜底都没成，这轮跳过（不再发顶层 @）')
+    channel.noteAttempt({ phase: 'mention-skipped', ok: false, error: String(inThread?.error || rootError || '').slice(0, 120) })
+    return { ok: false, deferred: true, error: '没发（真 @ 已撤）' }
   }
 
   async function commentTick() {
     if (!cfg.enabled || cfg.commentEnabled === false || commentState.busy) return
     if (existsSync(PAUSE_FILE)) return
+    const g2 = runtime.canWork()
+    if (!g2.ok) { warn(`[运行] 评论线跳过：${g2.reason}`); return }
     // 正在发布作品：浏览器和页面都被占着，这条线整个让路
     if (typeof channel.isPublishing === 'function' && channel.isPublishing()) {
       warn('正在发布作品，评论这轮跳过（发布锁）')
@@ -908,6 +987,8 @@ export function apply(ctx, config = {}) {
 
   async function publishTick() {
     if (!cfg.enabled || cfg.publishEnabled === false) return
+    const g3 = runtime.canWork()
+    if (!g3.ok) return
     if (publishState.busy || existsSync(PAUSE_FILE)) return
     if (Date.now() < publishState.at) return
     publishState.at = Date.now() + nextPublishDelay()
@@ -1015,6 +1096,15 @@ export function apply(ctx, config = {}) {
       }).catch(() => {})
     } catch (error) {
       warn('[维护] 启动通道体检失败：' + (error?.message || error))
+    }
+
+    // 运行环境巡检：多开 / 没有 aurabot / 连不上宿主，都会在这里被发现并静默
+    try {
+      runtime.probe().catch(() => {})
+      const rt = setInterval(() => { runtime.probe().catch(() => {}) }, 5 * 60_000)
+      rt?.unref?.()
+    } catch (error) {
+      warn('[运行] 巡检启动失败：' + (error?.message || error))
     }
 
     // 自主发作品：隔一阵看一眼，想发就发一条（配额 2 条/天，发布期间评论线让路）
